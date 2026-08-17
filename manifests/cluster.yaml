@@ -1,6 +1,7 @@
 # The OtelDBCluster exercised by the e2e suite: three symmetric nodes on the per-node `file`
-# backend with replication factor 2, so a single node loss (chaos specs) is survivable and a
-# wiped node re-replicates its shards from a peer. Image is pinned to the locally built,
+# backend with replication factor 2 and cluster.privateBackend set, so a single node loss (chaos
+# specs) is survivable and a wiped node re-replicates its shards from a peer. Image is pinned to
+# the locally built,
 # kind-loaded oteldb (see internal/build); imagePullPolicy IfNotPresent keeps it from reaching
 # for the registry. Sizes/resources are trimmed to run comfortably inside kind.
 apiVersion: db.oteldb.io/v1alpha1
@@ -26,6 +27,11 @@ spec:
     replicationFactor: 2
     shardsPerTenant: 4
     peerPort: 7946
+    # Shared-nothing: every node's `file` backend is its own PVC, not a store its peers can read,
+    # so flushed parts must be mirrored node-to-node by cluster/partsync. Without this the ring
+    # replicates only the unflushed head and each flushed part exists in exactly ONE copy at
+    # replicationFactor 2 (oteldb/oteldb#1262). The `private_backend` spec asserts it took effect.
+    privateBackend: true
 
   signals:
     metrics: true

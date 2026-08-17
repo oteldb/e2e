@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"fmt"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -56,25 +57,32 @@ var _ = Describe("Chaos", func() {
 	})
 
 	// Disk loss (a node's local PersistentVolume is wiped) vs. pod loss (above) exercises a
-	// different guarantee. With the per-node `file` backend, a node's data lives on its own PVC
-	// (WAL + parts); RF replication and read fan-out provide write-durability and availability
-	// while a peer is transiently down, but reads are primary-authoritative — a node that returns
-	// under the same identity with an empty disk is NOT auto-restored from replicas within the
-	// query window (that recovery is the shared S3 backend's job, and out of scope here). So the
-	// guarantee this spec asserts is self-healing + continued availability: the wiped node
-	// rejoins with a fresh PVC, the cluster returns to Ready, and it keeps ingesting and serving.
-	It("self-heals and stays available after a node loses its local disk (PVC)", func(ctx SpecContext) {
+	// different guarantee: the returning node has its identity but none of its data, so nothing on
+	// its own disk can restore it. In shared-nothing mode it is restored from its peers instead —
+	// the node discovers it owns a shard it has no engine for, mirrors that shard's backend objects
+	// from a peer over the parts endpoints (cluster/partsync), and loads them. The pass runs on the
+	// engine's maintenance tick, whose cadence is spec.engine.flushInterval (10s here), so recovery
+	// is a tick or two, not a query-window wait.
+	//
+	// This works only because spec.cluster.privateBackend is set (see durability_test.go). Without
+	// it the node loops "gained shard with no local engine" at the maintenance cadence forever: the
+	// sync is skipped as a no-op for a supposedly-shared store, so no bucket index ever appears
+	// locally, so no engine is ever created, so the node stays permanently empty.
+	It("restores a node's shards from its peers after it loses its local disk (PVC)", func(ctx SpecContext) {
 		runID := "chaos-disk-" + randID()
 
 		By("establishing a baseline before the disruption")
 		ingest, clients := endpoints()
 		ingestAndVerify(ctx, ingest, clients, runID)
 
-		By("deleting one oteldb pod together with its PersistentVolumeClaim (disk loss)")
-		pods, err := kubeutil.PodNames(conf.Namespace, selector())
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pods).To(HaveLen(3))
-		victim := pods[len(pods)-1]
+		By("waiting for a flushed, already-mirrored part to exist")
+		// Only flushed parts can be mirrored — the head is the ring's business, not partsync's — so
+		// there must be something on the victim's disk worth recovering, and a peer copy to recover
+		// it from. Waiting for both makes the wipe a test of restoration rather than of luck.
+		signal, holders := waitReplicatedPart(ctx)
+
+		By(fmt.Sprintf("deleting a pod holding flushed %s parts, together with its PersistentVolumeClaim", signal))
+		victim := holders[0]
 		// The per-pod PVC is named "<dataVolume>-<pod>" == "data-<pod>" (StatefulSet convention).
 		// Mark the PVC for deletion first (non-blocking; it is pinned by the running pod's
 		// pvc-protection finalizer), then force-delete the pod so the finalizer clears and the
@@ -84,8 +92,37 @@ var _ = Describe("Chaos", func() {
 
 		waitClusterHealthy()
 
+		By("verifying the wiped node mirrors its shards back from a peer")
+		Eventually(func(ctx SpecContext) (int64, error) {
+			st, err := nodeStorage(ctx, victim)
+			if err != nil {
+				return 0, err
+			}
+			if st.Engine.Cluster.PartSync == nil {
+				return 0, fmt.Errorf("%s reports no part-sync stats (private_backend not in effect)", victim)
+			}
+			return st.Engine.Cluster.PartSync.Mirrored, nil
+		}).WithContext(ctx).WithTimeout(4*time.Minute).WithPolling(5*time.Second).
+			Should(BeNumerically(">", 0), "%s never mirrored a peer's parts after losing its disk", victim)
+
+		By(fmt.Sprintf("verifying the wiped node holds flushed %s parts again", signal))
+		Eventually(func(ctx SpecContext) (int64, error) {
+			st, err := nodeStorage(ctx, victim)
+			if err != nil {
+				return 0, err
+			}
+			return st.PartsFor(signal), nil
+		}).WithContext(ctx).WithTimeout(4*time.Minute).WithPolling(5*time.Second).
+			Should(BeNumerically(">", 0), "%s did not get its %s parts back from its peers", victim, signal)
+
+		By("verifying the pre-disruption telemetry is still queryable")
+		_, clientsAfter := endpoints()
+		Eventually(func() (bool, error) {
+			return clientsAfter.LogsContain(ctx, `{service_name="oteldb-e2e-logs"}`, runID)
+		}).Should(BeTrue(), "data ingested before the disk loss became unqueryable")
+
 		By("verifying the recovered cluster accepts and serves new telemetry across all signals")
 		ingest2, clients2 := endpoints()
 		ingestAndVerify(ctx, ingest2, clients2, runID+"-after")
-	})
+	}, SpecTimeout(15*time.Minute))
 })
