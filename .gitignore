@@ -4,6 +4,9 @@
 *.test
 *.out
 
+# Ref-pinned sibling checkouts (E2E_SRC_CACHE)
+/.e2e-src/
+
 # Logs and scratch output
 *.log
 

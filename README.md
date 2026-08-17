@@ -100,6 +100,7 @@ shared-store cluster that isn't one.
 make test          # full run: build + fresh kind cluster + all specs + teardown
 make test-keep     # same, but leave the cluster up for inspection
 make test-fast     # rebuild oteldb from source, reuse an existing cluster (fast iteration)
+make test-roles    # full run plus the odbingest/odbselect role pools (see below)
 make test-no-build # reuse cluster AND already-loaded images (fastest; just re-run specs)
 make cluster       # create the kind cluster only
 make clean         # delete the kind cluster
@@ -118,8 +119,16 @@ make test-fast     # rebuild + reload oteldb, redeploy CR, re-run — repeat on 
 |-----|---------|---------|
 | `OTELDB_SRC` | `/src/oteldb/oteldb` | oteldb source tree to build |
 | `OPERATOR_SRC` | `/src/oteldb/operator` | operator source tree to build/deploy |
+| `OTELDB_REF` | _unset_ | build oteldb from this git ref instead of `OTELDB_SRC` (branch, tag or SHA) |
+| `OPERATOR_REF` | _unset_ | build the operator from this git ref instead of `OPERATOR_SRC` |
+| `OTELDB_REPO` | `https://github.com/oteldb/oteldb.git` | repo cloned when `OTELDB_REF` is set |
+| `OPERATOR_REPO` | `https://github.com/oteldb/operator.git` | repo cloned when `OPERATOR_REF` is set |
+| `E2E_SRC_CACHE` | `.e2e-src` | where ref-pinned clones are cached between runs |
 | `OTELDB_IMAGE` | `oteldb/oteldb:e2e` | built oteldb image tag (must match `manifests/cluster.yaml` `spec.image`) |
 | `OPERATOR_IMAGE` | `oteldb/operator:e2e` | built operator image tag |
+| `INGEST_IMAGE` | `oteldb/odbingest:e2e` | built odbingest image tag (must match `manifests/role-pools.yaml`) |
+| `QUERY_IMAGE` | `oteldb/odbselect:e2e` | built odbselect image tag (must match `manifests/role-pools.yaml`) |
+| `E2E_ROLE_POOLS` | _unset_ | also deploy and exercise the `spec.ingest` / `spec.query` pools |
 | `KIND_CLUSTER` | `oteldb-e2e` | kind cluster name |
 | `KIND_CONFIG` | `kind.yaml` | kind cluster config |
 | `E2E_NAMESPACE` | `oteldb-e2e` | namespace for the cluster + etcd |
@@ -128,18 +137,50 @@ make test-fast     # rebuild + reload oteldb, redeploy CR, re-run — repeat on 
 | `E2E_REUSE_CLUSTER` | _unset_ | assume the kind cluster already exists (no create/delete) |
 | `E2E_KEEP_CLUSTER` | _unset_ | leave the kind cluster running after the suite |
 
+## Role pools (disaggregated topology)
+
+By default the cluster is symmetric: every node ingests, stores and queries. Setting
+`E2E_ROLE_POOLS=1` merge-patches `manifests/role-pools.yaml` onto the same CR, adding a stateless
+`odbingest` pool (`spec.ingest`) and a stateless `odbselect` pool (`spec.query`), each a Deployment
+behind its own Service, each scaling independently of the storage nodes.
+
+`roles_test.go` then writes through the ingest pool's Service and reads back through the query
+pool's. That crossing is the whole point of the split and the one thing a symmetric suite cannot
+check: with one process doing both, a write-then-read proves nothing about the boundary. It also
+asserts the pools stay out of the storage ring — a pool pod that joined it would own shards whose
+data it does not have — and that losing a pod from each pool costs only capacity.
+
+The two binaries are built from the same oteldb source tree as `oteldb` itself
+(`./cmd/odbingest`, `./cmd/odbselect`), so the fact that neither is in a released image is not a
+problem here.
+
+This needs changes that are not on `main` yet — oteldb/operator#14 (`spec.ingest`),
+oteldb/operator#15 (`spec.query`, based on #14) and oteldb/oteldb#1266 (`cmd/odbselect`) — plus
+oteldb/operator#16 for `spec.cluster.privateBackend`. Point the suite at them with the ref knobs:
+
+```bash
+E2E_ROLE_POOLS=1 \
+OPERATOR_REF=claude/role-query-group \
+OTELDB_REF=claude/1263-odbselect \
+make test
+```
+
+Once they land, drop the two `*_REF` variables (or set them to `main`) and everything else is
+unchanged.
+
 ## Layout
 
 ```
 manifests/
   etcd-dev.yaml     dev etcd (single replica, emptyDir) — bring-your-own coordination
   cluster.yaml      the OtelDBCluster under test (file backend, RF=2, image pinned)
+  role-pools.yaml   merge patch adding the odbingest/odbselect pools (E2E_ROLE_POOLS)
 fast.Dockerfile     minimal image wrapping a host-built binary (fast rebuild path)
 kind.yaml           1 control-plane + 3 workers (room to spread replicas + survive a node loss)
 internal/
   cfg/              env-driven suite configuration
   shell/            command execution wrappers (docker/kind/kubectl/go/make)
-  build/            fast image path: host go build -> COPY image -> kind load
+  build/            fast image path: host go build -> COPY image -> kind load; ref-pinned checkouts
   kubeutil/         kubectl helpers: apply/wait/list/delete + Service port-forward
   otlp/             OTLP/gRPC ingest (traces/logs/metrics) + Tempo/Loki/Prometheus query clients
   nodeadmin/        per-node admin API client (/api/v1/storage): parts, shards, part-sync stats
@@ -148,4 +189,5 @@ helpers_test.go     shared port-forward + ingest/verify + flushed-part helpers
 normal_test.go      happy-path ingest/query specs
 durability_test.go  shared-nothing mode + flushed-part replication specs
 chaos_test.go       pod-kill and disk-loss recovery specs
+roles_test.go       disaggregated ingest/query pool specs (E2E_ROLE_POOLS)
 ```
