@@ -82,10 +82,17 @@ ever created, so it keeps rediscovering the same missing shard. The node stays p
 `docker`, `kind`, `kubectl`, and a Go toolchain — all on `PATH`. The sibling `../oteldb` and
 `../operator` source trees must be present (override with env vars below).
 
-The operator must understand `spec.cluster.privateBackend`. It is not on `oteldb/operator@main`
-yet, and a CRD prunes fields it does not know about, so an older operator deploys the cluster
-*without* it and `durability_test.go` fails with "reports no part-sync stats" — deliberately, since
-the alternative is silently testing a shared-store cluster that isn't one.
+The operator must understand `spec.cluster.privateBackend` (oteldb/operator#16). It is not on
+`oteldb/operator@main` yet, so against an older operator the run stops at
+
+```
+error when creating "manifests/cluster.yaml": OtelDBCluster in version "v1alpha1" cannot be
+handled as a OtelDBCluster: strict decoding error: unknown field "spec.cluster.privateBackend"
+```
+
+That is the good failure. `durability_test.go` is the backstop for the bad one — an operator that
+accepts the field and drops it on the floor would otherwise leave the suite quietly testing a
+shared-store cluster that isn't one.
 
 ## Running
 
