@@ -16,7 +16,8 @@ The suite:
 2. **Deploys the operator** (CRDs + controller-manager) via the operator's own Makefile. There are
    no webhooks, so cert-manager is not required.
 3. **Brings up a clustered `OtelDBCluster`** — 3 symmetric nodes on the per-node `file` backend
-   with `replicationFactor: 2`, backed by a bring-your-own dev etcd (`manifests/etcd-dev.yaml`).
+   with `replicationFactor: 2` and `cluster.privateBackend` set, backed by a bring-your-own dev
+   etcd (`manifests/etcd-dev.yaml`).
 4. **Exercises the normal path**: ingests traces, logs and metrics over OTLP/gRPC and reads each
    back through its native query API (Tempo `/api/traces`, Loki `/loki/api/v1/query_range`,
    Prometheus `/api/v1/query`).
@@ -24,22 +25,74 @@ The suite:
    - **Pod kill** — force-delete a node (its PVC is retained); assert previously-ingested data
      stays queryable (it is restored from the node's own WAL/parts on the PVC), the cluster
      returns to Ready, and fresh telemetry ingests/queries.
-   - **Disk loss** — delete a node *and its PVC*; assert the cluster self-heals (the wiped node
-     rejoins with a fresh PVC and the cluster returns to Ready) and stays available (new telemetry
-     ingests/queries across all signals).
+   - **Disk loss** — delete a node *and its PVC*; assert the wiped node mirrors its shards back
+     from a peer, holds the flushed parts again, and that the pre-disruption data stays queryable
+     and new telemetry still ingests across all signals.
 
-   > **Durability note.** With the per-node `file` backend, a node's data lives on its own PVC
-   > (WAL + parts). RF replication and read fan-out provide write-durability and availability while
-   > a peer is transiently down, but reads are primary-authoritative: a node returning under the
-   > same identity with an *empty* disk is not auto-restored from replicas within the query window.
-   > That disaster-recovery case is what the shared S3 backend addresses — which is intentionally
-   > **out of scope here** (file backend only). So the disk-loss spec asserts self-healing +
-   > availability, not recovery of the wiped node's historical data.
+6. **Asserts the cluster really is in shared-nothing mode** (`durability_test.go`) — see below.
+
+## Durability on the `file` backend
+
+Each node's `file` backend is its own PVC, which its peers cannot read. Two different mechanisms
+cover the two halves of a node's data, and only one of them is on by default:
+
+| what | replicated by | when |
+|---|---|---|
+| unflushed head | the ring's primary-authoritative write path (`replicationFactor`) | always |
+| flushed parts  | `cluster/partsync`, mirroring backend objects over the parts HTTP endpoints | only with `storage.cluster.private_backend` |
+
+`private_backend` is *not* inferable from the backend type — an S3 bucket shared by every node and
+a per-node local disk are both legal `backend:` values — so it has to be declared, and the
+operator's own default topology (a StatefulSet with a per-pod `ReadWriteOnce` PVC) is exactly the
+shared-nothing case that needs it. `manifests/cluster.yaml` sets `spec.cluster.privateBackend: true`
+for that reason, and `durability_test.go` asserts the node is actually running that way rather than
+trusting the manifest, because the misconfigured shape is invisible from the outside: writes still
+reach every replica, and every query is still answered.
+
+**Measured, with `privateBackend` set.** A flushed part lands on `replicationFactor` nodes. Wiping a
+node's PVC and letting it return under the same identity restores it from its peers in roughly one
+maintenance tick (the tick cadence *is* `spec.engine.flushInterval`, 10s here): the node finds it
+owns a shard it has no engine for, `cluster/partsync` mirrors that shard's backend objects from a
+peer, and the engine loads them —
+
+```
+bootstrap: gained shard with no local engine   shard=default/_s0
+bootstrap: shard signal loaded                 shard=default/_s0 signal=log
+part_sync: mirrored=1 copied=9 copied_bytes=557
+```
+
+That is what the disk-loss chaos spec now asserts. It is a change from what this README used to
+claim ("a node returning with an empty disk is not auto-restored from replicas") — that note was
+written while the flag was silently off, and it is wrong once the flag is on.
+
+**Measured, without it** (oteldb/oteldb#1262 — the state this suite was previously running in): each
+flushed part exists in exactly **one** copy despite `replicationFactor: 2`, and a node that loses
+its disk never recovers. It logs
+
+```
+bootstrap: gained shard with no local engine   shard=default/_s3
+```
+
+once per maintenance tick, forever: the mirror pass is skipped as a no-op for a store the node
+believes its peers can already read, so no bucket index ever appears on its disk, so no engine is
+ever created, so it keeps rediscovering the same missing shard. The node stays permanently empty.
 
 ## Requirements
 
 `docker`, `kind`, `kubectl`, and a Go toolchain — all on `PATH`. The sibling `../oteldb` and
 `../operator` source trees must be present (override with env vars below).
+
+The operator must understand `spec.cluster.privateBackend` (oteldb/operator#16). It is not on
+`oteldb/operator@main` yet, so against an older operator the run stops at
+
+```
+error when creating "manifests/cluster.yaml": OtelDBCluster in version "v1alpha1" cannot be
+handled as a OtelDBCluster: strict decoding error: unknown field "spec.cluster.privateBackend"
+```
+
+That is the good failure. `durability_test.go` is the backstop for the bad one — an operator that
+accepts the field and drops it on the floor would otherwise leave the suite quietly testing a
+shared-store cluster that isn't one.
 
 ## Running
 
@@ -89,8 +142,10 @@ internal/
   build/            fast image path: host go build -> COPY image -> kind load
   kubeutil/         kubectl helpers: apply/wait/list/delete + Service port-forward
   otlp/             OTLP/gRPC ingest (traces/logs/metrics) + Tempo/Loki/Prometheus query clients
+  nodeadmin/        per-node admin API client (/api/v1/storage): parts, shards, part-sync stats
 suite_test.go       Ginkgo bootstrap: kind + build/load + deploy operator + bring up cluster
-helpers_test.go     shared port-forward + ingest/verify helpers
+helpers_test.go     shared port-forward + ingest/verify + flushed-part helpers
 normal_test.go      happy-path ingest/query specs
+durability_test.go  shared-nothing mode + flushed-part replication specs
 chaos_test.go       pod-kill and disk-loss recovery specs
 ```
