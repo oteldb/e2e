@@ -1,0 +1,32 @@
+# The disaggregated half of the topology, merge-patched onto manifests/cluster.yaml when
+# E2E_ROLE_POOLS is set: the same three storage nodes, plus a stateless odbingest pool and a
+# stateless odbselect pool that scale on their own. Neither pool is a ring member or holds data —
+# both watch etcd for membership and resolve shard owners locally.
+#
+# Images are the locally built, kind-loaded odbingest/odbselect binaries (internal/build). They must
+# be separate images: they are separate binaries, and odbselect ships in no released image yet. The
+# pools inherit spec.imagePullPolicy (IfNotPresent) from the cluster, so kind never reaches out.
+#
+# Two replicas each is the smallest count that still proves the pools are pools — a Service in front
+# of more than one pod, so a query can land on a different replica than the one that would have been
+# picked for the write.
+spec:
+  ingest:
+    replicas: 2
+    image: oteldb/odbingest:e2e
+    resources:
+      requests:
+        cpu: "100m"
+        memory: 128Mi
+      limits:
+        memory: 512Mi
+
+  query:
+    replicas: 2
+    image: oteldb/odbselect:e2e
+    resources:
+      requests:
+        cpu: "100m"
+        memory: 128Mi
+      limits:
+        memory: 512Mi

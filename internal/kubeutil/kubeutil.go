@@ -41,6 +41,13 @@ func Delete(namespace, path string) error {
 	return err
 }
 
+// PatchMerge applies a strategic-merge patch from a file to one resource.
+func PatchMerge(namespace, kind, name, path string) error {
+	_, err := Kubectl("patch", kind, name, "-n", namespace,
+		"--type=merge", "--patch-file", path)
+	return err
+}
+
 // EnsureNamespace creates the namespace if it does not already exist.
 func EnsureNamespace(ns string) error {
 	if _, err := Kubectl("get", "namespace", ns); err == nil {
@@ -51,10 +58,34 @@ func EnsureNamespace(ns string) error {
 }
 
 // WaitRollout blocks until a StatefulSet/Deployment rollout completes within timeout.
+//
+// It waits for the object to exist first. The workloads here are created by the operator in
+// response to the CR, so right after applying one there is a window where it does not exist yet —
+// and `kubectl rollout status` does not wait through that, it fails immediately with NotFound.
 func WaitRollout(namespace, kindName string, timeout time.Duration) error {
+	if err := WaitExists(namespace, kindName, timeout); err != nil {
+		return err
+	}
 	_, err := Kubectl("rollout", "status", kindName,
 		"-n", namespace, fmt.Sprintf("--timeout=%s", timeout))
 	return err
+}
+
+// WaitExists polls until a resource exists, or timeout elapses.
+func WaitExists(namespace, kindName string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var last error
+	for {
+		if _, err := Kubectl("get", kindName, "-n", namespace); err == nil {
+			return nil
+		} else {
+			last = err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s did not appear in %s: %w", kindName, timeout, last)
+		}
+		time.Sleep(2 * time.Second)
+	}
 }
 
 // WaitAvailable waits for a deployment to report Available (used for the operator manager).

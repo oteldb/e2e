@@ -33,6 +33,18 @@ test-fast: ## Rebuild oteldb from local source and re-run against the EXISTING k
 test-no-build: ## Re-run against the existing cluster WITHOUT rebuilding/reloading images.
 	E2E_REUSE_CLUSTER=true E2E_SKIP_BUILD=true go test ./... $(GO_TEST_FLAGS)
 
+# Role pools need spec.ingest/spec.query (oteldb/operator#14, #15) and cmd/odbselect
+# (oteldb/oteldb#1266). Until those land, build the siblings from their branches; afterwards drop
+# the refs (or set them to main) and the target is just `E2E_ROLE_POOLS=1`.
+ROLE_OPERATOR_REF ?= claude/role-query-group
+ROLE_OTELDB_REF   ?= claude/1263-odbselect
+
+.PHONY: test-roles
+test-roles: ## Run the suite with the odbingest/odbselect role pools deployed as well.
+	E2E_ROLE_POOLS=1 \
+	OPERATOR_REF=$(ROLE_OPERATOR_REF) OTELDB_REF=$(ROLE_OTELDB_REF) \
+	go test ./... $(GO_TEST_FLAGS)
+
 .PHONY: cluster
 cluster: ## Create the kind cluster only.
 	kind create cluster --name $(KIND_CLUSTER) --config kind.yaml --wait 120s

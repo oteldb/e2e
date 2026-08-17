@@ -53,6 +53,7 @@ var _ = BeforeSuite(func() {
 	SetDefaultEventuallyPollingInterval(2 * time.Second)
 
 	ensureKindCluster()
+	resolveSources()
 
 	if conf.SkipBuild {
 		By("skipping image build (E2E_SKIP_BUILD set); reusing loaded images")
@@ -64,6 +65,18 @@ var _ = BeforeSuite(func() {
 		By("building and loading the operator image from local source (fast path)")
 		Expect(build.BinaryImage(conf.OperatorSrc, "./cmd", "manager", conf.OperatorImage, conf.KindCluster)).
 			To(Succeed(), "Failed to build/load operator image")
+
+		if conf.RolePools {
+			// odbingest and odbselect are separate binaries, and odbselect ships in no released
+			// image yet — which is precisely why the suite builds from source.
+			By("building and loading the odbingest image from local source (fast path)")
+			Expect(build.BinaryImage(conf.OteldbSrc, "./cmd/odbingest", "odbingest", conf.IngestImage, conf.KindCluster)).
+				To(Succeed(), "Failed to build/load odbingest image")
+
+			By("building and loading the odbselect image from local source (fast path)")
+			Expect(build.BinaryImage(conf.OteldbSrc, "./cmd/odbselect", "odbselect", conf.QueryImage, conf.KindCluster)).
+				To(Succeed(), "Failed to build/load odbselect image")
+		}
 	}
 
 	deployOperator()
@@ -110,6 +123,22 @@ func ensureKindCluster() {
 	Expect(err).NotTo(HaveOccurred(), "Failed to create kind cluster")
 }
 
+// resolveSources swaps the configured local source trees for ref-pinned clones when OTELDB_REF /
+// OPERATOR_REF are set, so the suite can run against branches that have not merged yet (and against
+// main once they have) without touching a developer's checkout.
+func resolveSources() {
+	oteldb, err := build.Source("oteldb", conf.OteldbSrc, conf.OteldbRepo, conf.OteldbRef, conf.SrcCache)
+	Expect(err).NotTo(HaveOccurred(), "Failed to resolve the oteldb source tree")
+	conf.OteldbSrc = oteldb
+
+	operator, err := build.Source("operator", conf.OperatorSrc, conf.OperatorRepo, conf.OperatorRef, conf.SrcCache)
+	Expect(err).NotTo(HaveOccurred(), "Failed to resolve the operator source tree")
+	conf.OperatorSrc = operator
+
+	_, _ = fmt.Fprintf(GinkgoWriter, "building oteldb from %s, operator from %s\n",
+		conf.OteldbSrc, conf.OperatorSrc)
+}
+
 // deployOperator installs the CRDs and controller-manager via the operator's Makefile. No webhooks
 // exist, so cert-manager is skipped.
 func deployOperator() {
@@ -119,7 +148,18 @@ func deployOperator() {
 	_, err := shell.Run(deploy)
 	Expect(err).NotTo(HaveOccurred(), "Failed to deploy operator")
 
+	// The image tag is fixed, so a manager already running from a previous run keeps its old binary
+	// even though `kind load` replaced the image underneath it — `make deploy` sees an unchanged
+	// pod template and does nothing. On a fresh cluster that is moot; on a reused one (the fast
+	// loop, and any run that switches OPERATOR_REF) it silently tests the previous operator.
+	By("restarting the controller-manager onto the just-loaded image")
+	_, err = kubeutil.Kubectl("rollout", "restart", "deployment/operator-controller-manager",
+		"-n", conf.OperatorNamespace)
+	Expect(err).NotTo(HaveOccurred(), "Failed to restart the controller-manager")
+
 	By("waiting for the controller-manager to become Available")
+	Expect(kubeutil.WaitRollout(conf.OperatorNamespace, "deployment/operator-controller-manager", 3*time.Minute)).
+		To(Succeed(), "controller-manager did not roll out")
 	Expect(kubeutil.WaitAvailable(conf.OperatorNamespace, "operator-controller-manager", 3*time.Minute)).
 		To(Succeed(), "controller-manager did not become Available")
 }
@@ -138,9 +178,25 @@ func deployEtcdAndCluster() {
 	By("applying the OtelDBCluster")
 	Expect(kubeutil.Apply(conf.Namespace, "manifests/cluster.yaml")).To(Succeed())
 
+	if conf.RolePools {
+		// The pools are a merge patch rather than a second manifest so the storage half of the
+		// topology under test stays defined in exactly one place.
+		By("patching in the odbingest and odbselect role pools")
+		Expect(kubeutil.PatchMerge(conf.Namespace, "oteldbcluster", conf.ClusterName, "manifests/role-pools.yaml")).
+			To(Succeed(), "Failed to add the role pools to the OtelDBCluster")
+	}
+
 	By("waiting for the oteldb StatefulSet rollout")
 	Expect(kubeutil.WaitRollout(conf.Namespace, "statefulset/"+conf.ClusterName, 5*time.Minute)).
 		To(Succeed(), "oteldb StatefulSet did not roll out")
+
+	if conf.RolePools {
+		By("waiting for the ingest and query pool rollouts")
+		Expect(kubeutil.WaitRollout(conf.Namespace, "deployment/"+conf.ClusterName+"-ingest", 5*time.Minute)).
+			To(Succeed(), "odbingest pool did not roll out")
+		Expect(kubeutil.WaitRollout(conf.Namespace, "deployment/"+conf.ClusterName+"-query", 5*time.Minute)).
+			To(Succeed(), "odbselect pool did not roll out")
+	}
 
 	By("waiting for the OtelDBCluster to report Ready")
 	Eventually(func() (string, error) {
