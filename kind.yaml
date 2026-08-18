@@ -2,8 +2,20 @@
 # symmetric oteldb replicas (plus the dev etcd) can spread across nodes and pod anti-affinity /
 # topology-spread behaves like a real deployment. Chaos specs delete pods/PVCs and rely on the
 # StatefulSet rescheduling onto a surviving node.
+#
+# containerdConfigPatches only point containerd at its per-registry config directory. That
+# directory is empty unless E2E_REGISTRY is set, in which case internal/registry drops a
+# hosts.toml per registry into it after the cluster is created; with no registry configured this
+# patch changes nothing and the nodes pull from upstream as before.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+containerdConfigPatches:
+  # Both spellings: containerd 2.x reads the CRI image service config, 1.x the grpc plugin.
+  - |-
+    [plugins."io.containerd.cri.v1.images".registry]
+      config_path = "/etc/containerd/certs.d"
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"
 nodes:
   - role: control-plane
   - role: worker
