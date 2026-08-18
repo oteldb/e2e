@@ -74,6 +74,50 @@ make test-fast     # rebuild + reload oteldb, redeploy CR, re-run — repeat on 
 | `E2E_SKIP_BUILD` | _unset_ | reuse already-loaded images (skip host compile + load) |
 | `E2E_REUSE_CLUSTER` | _unset_ | assume the kind cluster already exists (no create/delete) |
 | `E2E_KEEP_CLUSTER` | _unset_ | leave the kind cluster running after the suite |
+| `E2E_REGISTRY` | _unset_ | `host:port` of a plain-HTTP registry to push built images to and mirror upstream pulls through (see below) |
+
+## Using a local registry (optional)
+
+By default the suite side-loads the images it builds with `kind load` and the nodes pull
+everything else — the kind node image, the dev etcd, the operator's dependencies — straight from
+upstream. Set `E2E_REGISTRY=host:port` and both change: built images are `docker push`ed there and
+pulled back by the nodes, and the nodes' containerd mirrors `docker.io`, `ghcr.io`, `quay.io` and
+`registry.k8s.io` through the same host. This is worth it on a machine that already runs a
+pull-through cache, and useless otherwise — hence off by default.
+
+```bash
+E2E_REGISTRY=10.0.0.1:5000 make test
+```
+
+The registry is assumed to speak plain HTTP, so the host must also be in the *host* docker daemon's
+`insecure-registries` for the push (and for kind's own node-image pull) to work.
+
+`internal/registry` writes one `hosts.toml` per registry into `/etc/containerd/certs.d` on each
+node — the directory `kind.yaml`'s `containerdConfigPatches` selects. That file is modelled on the
+config running on a real cluster ([`tdakkota/nixfra`][nixfra],
+`modules/registry-mirrors.nix`) rather than invented, because three of its properties are easy to
+get wrong and expensive to debug:
+
+1. **`docker.io`'s upstream must be `https://registry-1.docker.io`, not `https://docker.io`.**
+   The latter is a website. containerd follows the fallback, gets HTML back, and caches it in the
+   content store as if it were a manifest; every later pull of that image fails with
+   `unexpected media type text/html for sha256:...`, and it stays broken across containerd restarts
+   until the poisoned blob is evicted by hand:
+
+   ```bash
+   docker exec <node> ctr -n k8s.io content rm sha256:<digest>
+   ```
+
+2. **`override_path = true` is required.** The mirror is addressed as `<registry>/v2/<domain>`.
+   Without it containerd appends its own `/v2/<repo>` to that path and requests
+   `.../v2/docker.io/v2/library/alpine/manifests/3.21`, which 404s.
+
+3. **A pull-through mirror may re-digest what it caches.** Zot serves an `alpine` index digest that
+   differs from Docker Hub's, so a pull pinned to an upstream *digest* rather than a tag cannot be
+   satisfied from the mirror. Nothing to configure here — just do not expect digest pinning to
+   survive a mirror.
+
+[nixfra]: https://github.com/tdakkota/nixfra
 
 ## Layout
 
@@ -85,6 +129,7 @@ fast.Dockerfile     minimal image wrapping a host-built binary (fast rebuild pat
 kind.yaml           1 control-plane + 3 workers (room to spread replicas + survive a node loss)
 internal/
   cfg/              env-driven suite configuration
+  registry/         optional local-registry mirror config for the kind nodes
   shell/            command execution wrappers (docker/kind/kubectl/go/make)
   build/            fast image path: host go build -> COPY image -> kind load
   kubeutil/         kubectl helpers: apply/wait/list/delete + Service port-forward
