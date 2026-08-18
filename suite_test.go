@@ -13,6 +13,7 @@ import (
 	"github.com/oteldb/e2e/internal/build"
 	"github.com/oteldb/e2e/internal/cfg"
 	"github.com/oteldb/e2e/internal/kubeutil"
+	"github.com/oteldb/e2e/internal/registry"
 	"github.com/oteldb/e2e/internal/shell"
 )
 
@@ -53,6 +54,7 @@ var _ = BeforeSuite(func() {
 	SetDefaultEventuallyPollingInterval(2 * time.Second)
 
 	ensureKindCluster()
+	configureRegistry()
 
 	if conf.SkipBuild {
 		By("skipping image build (E2E_SKIP_BUILD set); reusing loaded images")
@@ -110,6 +112,18 @@ func ensureKindCluster() {
 	Expect(err).NotTo(HaveOccurred(), "Failed to create kind cluster")
 }
 
+// configureRegistry points the kind nodes' containerd at the configured registry, both as a
+// pull-through mirror and as the source of the images the build path pushes. No registry
+// configured (the default) leaves containerd alone.
+func configureRegistry() {
+	if conf.Registry == "" {
+		return
+	}
+	By(fmt.Sprintf("configuring the kind nodes to use registry %s", conf.Registry))
+	Expect(registry.Configure(conf.KindCluster, conf.Registry)).
+		To(Succeed(), "Failed to point the kind nodes at %s", conf.Registry)
+}
+
 // deployOperator installs the CRDs and controller-manager via the operator's Makefile. No webhooks
 // exist, so cert-manager is skipped.
 func deployOperator() {
@@ -137,6 +151,15 @@ func deployEtcdAndCluster() {
 
 	By("applying the OtelDBCluster")
 	Expect(kubeutil.Apply(conf.Namespace, "manifests/cluster.yaml")).To(Succeed())
+
+	if conf.Registry != "" {
+		// cluster.yaml pins the bare image tag; under a registry the built image lives behind a
+		// host, so the CR has to name it too or the nodes would look for an image nobody pushed.
+		By("repointing the OtelDBCluster at the registry-hosted image")
+		_, err := kubeutil.Kubectl("patch", "oteldbcluster", conf.ClusterName, "-n", conf.Namespace,
+			"--type=merge", "-p", fmt.Sprintf(`{"spec":{"image":%q}}`, conf.OteldbImage))
+		Expect(err).NotTo(HaveOccurred(), "Failed to repoint the OtelDBCluster at %s", conf.OteldbImage)
+	}
 
 	By("waiting for the oteldb StatefulSet rollout")
 	Expect(kubeutil.WaitRollout(conf.Namespace, "statefulset/"+conf.ClusterName, 5*time.Minute)).

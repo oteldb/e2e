@@ -13,6 +13,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2" //nolint:revive,staticcheck // dot-import is the Ginkgo idiom.
 
+	"github.com/oteldb/e2e/internal/cfg"
 	"github.com/oteldb/e2e/internal/shell"
 )
 
@@ -64,6 +65,17 @@ func BinaryImage(srcDir, cmdPkg, binName, image, kindCluster string) error {
 	)
 	if _, err := shell.Run(dockerBuild); err != nil {
 		return fmt.Errorf("docker build %s: %w", image, err)
+	}
+
+	// A tag naming a registry host (E2E_REGISTRY) is pushed there and pulled back by the nodes
+	// through the mirror internal/registry configured. A bare tag has nowhere to be pushed, so it
+	// is side-loaded into the nodes instead — the default.
+	if cfg.RegistryTagged(image) {
+		By(fmt.Sprintf("pushing %s", image))
+		if _, err := shell.Run(shell.Command("docker", "push", image)); err != nil {
+			return fmt.Errorf("docker push %s: %w", image, err)
+		}
+		return nil
 	}
 
 	By(fmt.Sprintf("loading %s into kind cluster %s", image, kindCluster))
